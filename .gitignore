@@ -1,1 +1,3 @@
 .venv/
+webcam-project/logs/responder_state.json
+webcam-project/logs/alerts.jsonl

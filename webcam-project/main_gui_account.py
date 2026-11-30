@@ -11,6 +11,7 @@ from tkinter import messagebox, simpledialog, ttk
 import cv2
 from PIL import Image, ImageTk
 
+from monitor_launcher import ensure_monitor, monitor_running, stop_monitor
 from auth_backend import AuthBackend, SAMPLE_COUNT, evaluate_samples
 from security_monitor import STATISTICS_FILE, counts_with_rates, is_authentication, new_counts, read_events
 
@@ -18,6 +19,7 @@ COUNTDOWN_SECONDS = 3
 FACE_WARNING = "Multiple faces detected. Please ensure only one person is visible."
 RETRY_MESSAGE = "Face ID authentication failed. Please try again."
 LOCKED_MESSAGE = "Face ID unavailable after 3 failed attempts. Please sign in using your password."
+ACCOUNT_LOCKED_MESSAGE = "Account locked: {reason}. Contact an administrator."
 
 
 def display_score(score):
@@ -100,6 +102,8 @@ class FaceGUI:
 
         for name in names:
             label = "Admin" if name == "root" and self.auth.is_admin(name) else name
+            if self.auth.accounts[name].get("locked"):
+                label += " (locked)"
             button = self.button(users, label, lambda username=name: self.select_account(username),
                                  fill="x", ipadx=16, ipady=6, pady=3)
             button.configure(width=32)
@@ -111,19 +115,30 @@ class FaceGUI:
 
     def select_account(self, username):
         self.selected_user = username
-        if self.auth.is_admin(username):
+        if self.auth.is_locked(username):
+            self.show_methods()
+        elif self.auth.is_admin(username):
             self.show_password()
         else:
             self.show_methods()
 
     def show_methods(self):
         self.page(self.selected_user)
+        account_locked = self.auth.is_locked(self.selected_user)
         ttk.Label(self.screen, text="Choose Login Method").pack(pady=10)
         face = self.button(self.screen, "Face ID", self.face_login, pady=4, ipadx=25)
-        if self.auth.face_id_locked(self.selected_user):
+        if account_locked:
+            face.state(["disabled"])
+            self.locked_label = ttk.Label(
+                self.screen, wraplength=500,
+                text=ACCOUNT_LOCKED_MESSAGE.format(reason=self.auth.lock_reason(self.selected_user)))
+            self.locked_label.pack(pady=6)
+        elif self.auth.face_id_locked(self.selected_user):
             face.state(["disabled"])
             ttk.Label(self.screen, text=LOCKED_MESSAGE, wraplength=500).pack(pady=6)
-        self.button(self.screen, "Password", self.show_password, pady=4, ipadx=25)
+        password = self.button(self.screen, "Password", self.show_password, pady=4, ipadx=25)
+        if account_locked:
+            password.state(["disabled"])
         self.button(self.screen, "Back", self.show_accounts, pady=4)
 
     def ask_secret(self, title, prompt):
@@ -143,6 +158,9 @@ class FaceGUI:
         def submit(_event=None):
             password = entry.get()
             entry.delete(0, "end")
+            if self.auth.is_locked(username):
+                self.show_methods()
+                return
             if not self.auth.check_password(username, password):
                 status.configure(text="Incorrect password.")
                 return
@@ -198,6 +216,7 @@ class FaceGUI:
         if admin:
             self.button(controls, "Add User", self.add_user, side="left", padx=(0, 6))
             self.button(controls, "Delete User", self.delete_user, side="left", padx=(0, 6))
+            self.button(controls, "Unlock Account", self.unlock_user, side="left", padx=(0, 6))
             self.button(controls, "Face Recognition Test", self.diagnostics, side="left", padx=(0, 6))
         statistics = ttk.Label(screen)
         if admin:
@@ -334,8 +353,42 @@ class FaceGUI:
         self.button(dialog, "Delete User", confirm, pady=8)
         self.button(dialog, "Cancel", dialog.destroy, pady=(0, 8))
 
+    def unlock_user(self):
+        actor = self.current_user
+        if not self.auth.is_admin(actor):
+            return
+        self.auth.refresh_accounts()
+        users = sorted(name for name, record in self.auth.accounts.items() if record.get("locked"))
+        if not users:
+            messagebox.showinfo("Unlock Account", "No locked accounts.", parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Unlock Account")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ttk.Label(dialog, text="Select an account to unlock").pack(padx=20, pady=8)
+        selected = ttk.Combobox(dialog, values=users, state="readonly")
+        selected.current(0)
+        selected.pack(padx=20, pady=8)
+
+        def confirm():
+            user = selected.get()
+            if not messagebox.askyesno("Unlock Account", f"Unlock {user}?", parent=dialog):
+                return
+            try:
+                self.auth.unlock_account(actor, user)
+            except (PermissionError, OSError) as exc:
+                messagebox.showerror("Unlock Account", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            self.dashboard()
+
+        self.button(dialog, "Unlock Account", confirm, pady=8)
+        self.button(dialog, "Cancel", dialog.destroy, pady=(0, 8))
+
     def face_login(self):
-        if self.auth.is_admin(self.selected_user) or self.auth.face_id_locked(self.selected_user):
+        if (self.auth.is_admin(self.selected_user) or self.auth.is_locked(self.selected_user)
+                or self.auth.face_id_locked(self.selected_user)):
             return
         self.deadline = None
         self.samples = []
@@ -409,6 +462,11 @@ class FaceGUI:
             return "Verifying…"
 
         result = evaluate_samples(self.samples)
+        if self.auth.is_locked(self.selected_user):
+            # Locked (e.g. by the incident responder) while this attempt was running.
+            self.auth.log_attempt([result], mode="authentication", requested_user=self.selected_user)
+            self.show_methods()
+            return ""
         if result["result"] == "recognized":
             try:
                 self.auth.clear_face_failures(self.selected_user)
@@ -500,7 +558,20 @@ class FaceGUI:
 
 
 def main():
+    monitor = ensure_monitor()
+    try:
+        return run_gui(monitor_missing=monitor is None and not monitor_running())
+    finally:
+        stop_monitor(monitor)
+
+
+def run_gui(monitor_missing=False):
     root = tk.Tk()
+    if monitor_missing:
+        root.after(200, lambda: messagebox.showwarning(
+            "Security monitor",
+            "The security monitor could not be started. Face ID attempts will not be recorded.",
+            parent=root))
     try:
         gui = FaceGUI(root)
     except (OSError, ValueError) as exc:

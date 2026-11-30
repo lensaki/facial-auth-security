@@ -9,7 +9,7 @@ from pathlib import Path
 folder = Path(__file__).resolve().parent
 models = folder / "models"
 faces_folder = folder / "faces"
-THRESHOLD = 0.30
+THRESHOLD = 0.363  # OpenCV SFace reference cosine threshold
 
 detector = cv2.FaceDetectorYN.create(
     str(models / "yunet.onnx"), "", (320, 320), 0.9

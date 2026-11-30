@@ -20,10 +20,12 @@ from security_monitor import UDP_ADDRESS
 BASE = Path(__file__).resolve().parent
 MODELS = BASE / "models"
 FACES = BASE / "faces"
-ACCOUNTS_PATH = BASE / "accounts.json"
+# FACEAUTH_ACCOUNTS overrides the accounts file (used by tests).
+ACCOUNTS_PATH = Path(os.environ.get("FACEAUTH_ACCOUNTS") or BASE / "accounts.json")
 THRESHOLD = 0.30
 SAMPLE_COUNT = 7
 MAX_FACE_FAILURES = 3
+LOCK_FIELDS = ("locked", "locked_reason", "locked_at")
 LOGGER = logging.getLogger(__name__)
 
 
@@ -87,7 +89,30 @@ class AuthBackend:
         self.save_accounts(accounts)
         return accounts
 
-    def save_accounts(self, accounts):
+    def refresh_accounts(self):
+        """Reload accounts.json so changes by other processes (the incident
+        responder's locks) take effect; keep the cached copy if it is unreadable."""
+        try:
+            self.accounts = self.load_accounts()
+        except (OSError, ValueError):
+            pass
+
+    def save_accounts(self, accounts, preserve_locks=True):
+        if preserve_locks:
+            # Never let a stale in-memory copy erase a lock written by another process.
+            try:
+                with ACCOUNTS_PATH.open(encoding="utf-8") as source:
+                    on_disk = json.load(source)
+            except (OSError, ValueError):
+                on_disk = {}
+            if isinstance(on_disk, dict):
+                accounts = dict(accounts)
+                for name, record in accounts.items():
+                    disk = on_disk.get(name)
+                    if (isinstance(disk, dict) and disk.get("locked")
+                            and not record.get("locked")):
+                        accounts[name] = {**record, **{key: disk[key] for key in LOCK_FIELDS
+                                                       if key in disk}}
         tmp = ACCOUNTS_PATH.with_suffix(".json.tmp")
         with tmp.open("w", encoding="utf-8") as output:
             json.dump(accounts, output, indent=2)
@@ -97,16 +122,39 @@ class AuthBackend:
     def is_admin(self, username):
         return self.accounts.get(username, {}).get("role") == "admin"
 
+    def is_locked(self, username):
+        self.refresh_accounts()
+        return bool(self.accounts.get(username, {}).get("locked"))
+
+    def lock_reason(self, username):
+        return self.accounts.get(username, {}).get("locked_reason") or "locked by security policy"
+
+    def unlock_account(self, actor, username):
+        self.refresh_accounts()
+        if not self.is_admin(actor) or username not in self.accounts or self.is_admin(username):
+            raise PermissionError("This account cannot be unlocked.")
+        record = {key: value for key, value in self.accounts[username].items()
+                  if key not in (*LOCK_FIELDS, "face_id_failures")}
+        self.save_accounts({**self.accounts, username: record}, preserve_locks=False)
+        self.send_security_event("account_unlocked", actor=actor, username=username)
+
     def check_password(self, username, password):
-        success = verify_password(password, self.accounts.get(username, {}))
-        self.send_security_event("login_attempt", username=username,
-                                 result="success" if success else "failure")
+        self.refresh_accounts()
+        record = self.accounts.get(username, {})
+        if record.get("locked"):
+            result, success = "locked", False
+        else:
+            success = verify_password(password, record)
+            result = "success" if success else "failure"
+        self.send_security_event("login_attempt", username=username, result=result)
         return success
 
     def face_id_locked(self, username):
+        self.refresh_accounts()
         return self.accounts.get(username, {}).get("face_id_failures", 0) >= MAX_FACE_FAILURES
 
     def record_face_failure(self, username):
+        self.refresh_accounts()
         record = self.accounts[username]
         failures = min(record.get("face_id_failures", 0) + 1, MAX_FACE_FAILURES)
         updated = {**record, "face_id_failures": failures}
@@ -118,6 +166,7 @@ class AuthBackend:
             raise
 
     def clear_face_failures(self, username):
+        self.refresh_accounts()
         record = self.accounts[username]
         if "face_id_failures" in record:
             updated = record.copy()
@@ -137,6 +186,7 @@ class AuthBackend:
             raise ValueError("Passwords do not match.")
 
     def replace_temporary_password(self, username, current, password, confirmation):
+        self.refresh_accounts()
         record = self.accounts[username]
         if not record.get("change_required") or not verify_password(current, record):
             raise ValueError("Password change could not be authorized.")
@@ -177,6 +227,7 @@ class AuthBackend:
             raise ValueError("Choose a unique username using letters, digits, _ or -.")
 
     def create_account(self, actor, username, password, confirmation, frame, faces):
+        self.refresh_accounts()
         if not self.is_admin(actor) or self.accounts[actor].get("change_required"):
             raise PermissionError("Administrator authorization is required.")
         self.validate_username(username)
@@ -223,6 +274,7 @@ class AuthBackend:
             self.load_faces()
 
     def delete_account(self, actor, username):
+        self.refresh_accounts()
         if not self.is_admin(actor) or username not in self.accounts or self.is_admin(username):
             raise PermissionError("This account cannot be deleted.")
         updated = self.accounts.copy()

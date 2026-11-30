@@ -14,8 +14,11 @@ from tkinter import ttk, messagebox
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
-from liveness import LivenessDetector
+from collections import deque
+
+from liveness import LivenessDetector, SPOOF, UNDECIDED, SPOOF_FRAMES, decide_liveness
 from monitor_launcher import ensure_monitor, monitor_running, stop_monitor
+from event_signing import sign_event
 
 BASE = Path(__file__).resolve().parent
 # Models live in models/ and enrolled faces in faces/ (shared with face_recognition.py).
@@ -68,6 +71,7 @@ class FaceGUI:
         self.detector = cv2.FaceDetectorYN.create(str(MODELS / "yunet.onnx"), "", (320, 320), 0.9)
         self.recognizer = cv2.FaceRecognizerSF.create(str(MODELS / "sface.onnx"), "")
         self.liveness_detector = LivenessDetector(MODELS / "MiniFASNetV2.onnx")
+        self.live_history = {}  # face index -> recent P(live) values (None = undecided frame)
         self.enrolled = {}
         self.load_faces()
         self.cap = None
@@ -429,9 +433,9 @@ class FaceGUI:
                 "threshold": THRESHOLD,
                 **result,
             }
-            payload = json.dumps(event, separators=(",", ":"))
+            payload = sign_event(event)
             try:
-                self.sender.sendto(payload.encode("utf-8"), UDP_ADDRESS)
+                self.sender.sendto(payload, UDP_ADDRESS)
                 self.append_event(f"#{self.attempt_id} {result['result']} "
                                   f"{result['identity'] or 'Unknown'} score={result['similarity']:.3f}")
             except OSError as exc:
@@ -480,6 +484,8 @@ class FaceGUI:
                     _, self.faces = self.detector.detect(frame)
                     preview = frame.copy()
                     self.results = []
+                    if self.mode != "recognize" or self.faces is None:
+                        self.live_history.clear()
                     if self.faces is not None:
                         for index, face in enumerate(self.faces, start=1):
                             x, y, fw, fh = map(int, face[:4])
@@ -493,16 +499,27 @@ class FaceGUI:
                                 best_name = max(scores, key=scores.get)
                                 score = scores[best_name]
                                 recognition_pass = score >= THRESHOLD
-                                is_live, liveness_score = self.liveness_detector.predict(
+                                state, live_probability = self.liveness_detector.assess(
                                     frame, (x, y, fw, fh))
+                                history = self.live_history.setdefault(
+                                    index, deque(maxlen=SPOOF_FRAMES))
+                                history.append(live_probability)
+                                # Spoof only if it holds across the last SPOOF_FRAMES frames.
+                                is_spoof = decide_liveness(history) == SPOOF
+                                is_live = not is_spoof
+                                if live_probability is None:
+                                    liveness_score = None
+                                else:
+                                    liveness_score = live_probability if is_live else 1 - live_probability
                                 identity = best_name if recognition_pass else None
-                                if not is_live:
+                                if is_spoof:
                                     result = "spoof"
                                     label = f"SPOOF  {identity or 'Unknown'}  {score:.2f}"
                                     color = bgr(WARN)
                                 elif recognition_pass:
                                     result = "recognized"
-                                    label = f"{identity}  {score:.2f}  LIVE"
+                                    label = (f"{identity}  {score:.2f}  MOVE INTO FRAME" if state == UNDECIDED
+                                             else f"{identity}  {score:.2f}  LIVE")
                                     color = bgr(SUCCESS)
                                 else:
                                     result = "unknown"
@@ -514,7 +531,11 @@ class FaceGUI:
                                                      "similarity": round(score, 4),
                                                      "recognition_pass": recognition_pass,
                                                      "liveness": "live" if is_live else "spoof",
-                                                     "liveness_score": round(liveness_score, 4),
+                                                     "liveness_pass": is_live and state != UNDECIDED,
+                                                     "liveness_score": (None if liveness_score is None
+                                                                        else round(liveness_score, 4)),
+                                                     "live_probability": (None if live_probability is None
+                                                                          else round(live_probability, 4)),
                                                      "bbox": [x, y, fw, fh]})
                             self.draw_face(preview, x, y, fw, fh, label, color)
                     if self.mode == "recognize" and self.auto_log.get() and self.results:

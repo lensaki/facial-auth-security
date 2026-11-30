@@ -5,6 +5,33 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+# A frame is only called "spoof" when P(spoof) >= SPOOF_THRESHOLD. The model's bare
+# argmax (P(spoof) > 0.5) flagged real faces; raise this to be more lenient.
+SPOOF_THRESHOLD = 0.585
+# An attempt is only judged spoof when the mean P(spoof) over the last SPOOF_FRAMES
+# decided frames is >= SPOOF_THRESHOLD (see decide_liveness).
+SPOOF_FRAMES = 5
+# If more than this fraction of the 1.5x expanded crop lies outside the frame, the
+# crop is mostly synthetic reflected padding, which the model can mistake for a
+# spoof artifact. Such frames are "undecided" (user should move into the frame).
+MAX_PADDING_FRACTION = 0.10
+
+LIVE, SPOOF, UNDECIDED = "live", "spoof", "undecided"
+
+
+def decide_liveness(live_probabilities, window=SPOOF_FRAMES, threshold=SPOOF_THRESHOLD):
+    """Judge an attempt from per-frame P(live) values (None = undecided frame).
+
+    Returns "spoof" only if at least `window` decided frames exist and their mean
+    P(spoof) over the last `window` is >= threshold; "undecided" if there are not
+    yet enough decided frames; otherwise "live".
+    """
+    decided = [p for p in live_probabilities if p is not None][-window:]
+    if len(decided) < window:
+        return UNDECIDED
+    mean_spoof = 1.0 - sum(decided) / len(decided)
+    return SPOOF if mean_spoof >= threshold else LIVE
+
 
 class LivenessDetector:
     """Classify an expanded YuNet face crop as live or spoof."""
@@ -26,7 +53,7 @@ class LivenessDetector:
         self.input_size = width
 
     @staticmethod
-    def _expanded_crop(frame, bbox, expansion=1.5):
+    def _crop_box(bbox, expansion=1.5):
         x, y, width, height = bbox
         if width <= 0 or height <= 0:
             raise ValueError("Face bounding box must have positive dimensions")
@@ -36,9 +63,20 @@ class LivenessDetector:
         center_y = y + height / 2
         left = int(round(center_x - side / 2))
         top = int(round(center_y - side / 2))
-        right = left + side
-        bottom = top + side
+        return left, top, left + side, top + side
 
+    @classmethod
+    def padding_fraction(cls, frame_shape, bbox):
+        """Fraction of the expanded square crop that lies outside the frame."""
+        left, top, right, bottom = cls._crop_box(bbox)
+        frame_height, frame_width = frame_shape[:2]
+        inside_w = max(0, min(frame_width, right) - max(0, left))
+        inside_h = max(0, min(frame_height, bottom) - max(0, top))
+        return 1.0 - (inside_w * inside_h) / ((right - left) * (bottom - top))
+
+    @classmethod
+    def _expanded_crop(cls, frame, bbox, expansion=1.5):
+        left, top, right, bottom = cls._crop_box(bbox, expansion)
         frame_height, frame_width = frame.shape[:2]
         crop = frame[max(0, top):min(frame_height, bottom),
                      max(0, left):min(frame_width, right)]
@@ -81,8 +119,8 @@ class LivenessDetector:
         tensor = crop.transpose(2, 0, 1).astype(np.float32) / 255.0
         return tensor[np.newaxis, ...]
 
-    def predict(self, frame, bbox):
-        """Return (is_live, confidence_of_predicted_class) for one frame."""
+    def live_probability(self, frame, bbox):
+        """Raw P(live) from the model for one frame (no threshold, no padding check)."""
         tensor = self._preprocess(frame, bbox)
         logits = self.session.run(None, {self.input_name: tensor})[0]
         logits = np.asarray(logits).reshape(-1)
@@ -91,6 +129,29 @@ class LivenessDetector:
 
         probabilities = np.exp(logits - np.max(logits))
         probabilities /= probabilities.sum()
-        is_live = bool(logits[0] >= logits[1])
-        predicted_index = 0 if is_live else 1
-        return is_live, float(probabilities[predicted_index])
+        return float(probabilities[0])
+
+    def assess(self, frame, bbox):
+        """Return (state, live_probability) for one frame.
+
+        state is "spoof" only if P(spoof) >= SPOOF_THRESHOLD, "undecided" (with
+        live_probability None) if the face is too close to the frame edge, else "live".
+        """
+        if self.padding_fraction(frame.shape, bbox) > MAX_PADDING_FRACTION:
+            return UNDECIDED, None
+        live_probability = self.live_probability(frame, bbox)
+        if 1.0 - live_probability >= SPOOF_THRESHOLD:
+            return SPOOF, live_probability
+        return LIVE, live_probability
+
+    def predict(self, frame, bbox):
+        """Return (is_live, confidence_of_predicted_class, live_probability).
+
+        Undecided frames (face too near the edge) are reported as not spoof, with
+        live_probability None; use assess() to tell them apart.
+        """
+        state, live_probability = self.assess(frame, bbox)
+        if live_probability is None:
+            return True, 0.0, None
+        is_live = state != SPOOF
+        return is_live, (live_probability if is_live else 1.0 - live_probability), live_probability

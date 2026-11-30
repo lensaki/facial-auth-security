@@ -5,6 +5,7 @@ import socket
 import uuid
 from datetime import datetime
 from pathlib import Path
+from event_signing import sign_event
 
 folder = Path(__file__).resolve().parent
 models = folder / "models"
@@ -127,9 +128,7 @@ try:
                 }
 
                 message = json.dumps(event)
-                sender.sendto(
-                    message.encode("utf-8"), ("127.0.0.1", 5005)
-                )
+                sender.sendto(sign_event(event), ("127.0.0.1", 5005))
                 print(message)
 
         if key == ord("q"):

@@ -73,6 +73,16 @@ Test options: `--accounts <path>`, `--logs-dir <dir>`, `--lock-port 0` (disable 
 ```powershell
 `models/MiniFASNetV2.onnx` is an independently trained MiniFASNetV2-SE binary Real/Spoof model from [facenox/face-antispoof-onnx](https://github.com/facenox/face-antispoof-onnx), pinned from its `98.20` model artifact. Its Apache-2.0 license is included as `models/MiniFASNetV2-LICENSE.txt`. The model expects a square 1.5x-expanded YuNet crop, RGB letterboxed to 128x128 and normalized to `[0, 1]`; `liveness.py` owns this preprocessing. The reported `liveness_score` is confidence in the predicted class (live or spoof), not always a live probability.
 
+### Spoof decision, threshold and multi-frame logic
+
+The raw model output is a bare argmax and flagged real faces as spoof, so decisions are made as follows (constants at the top of `liveness.py`):
+
+- `SPOOF_THRESHOLD = 0.585`: a frame is only "spoof" when P(spoof) >= 0.585. Raise it for fewer false spoofs, lower it for stricter checks.
+- `SPOOF_FRAMES = 5`: an attempt is only judged spoof when the mean P(spoof) over the last 5 decided frames is >= `SPOOF_THRESHOLD` (`decide_liveness`). The account GUI applies this over its `SAMPLE_COUNT` login samples in `evaluate_samples`; `main_gui.py` applies it to a rolling per-face window. A single spoof-looking frame no longer triggers a `spoof` result (and so no `suspected_spoof` lockout).
+- `MAX_PADDING_FRACTION = 0.10`: if more than 10% of the 1.5x expanded crop falls outside the frame (face too close to an edge, so the crop is filled with mirrored padding the model can mistake for an artifact), the frame is "undecided" and not judged. The login flow skips it and shows "Move your face into the centre of the frame."
+
+Events keep `liveness`, `liveness_pass`, `liveness_score` and `result`, and add `live_probability` (raw P(live), `null` for undecided frames).
+
 This is the project's initial frame-by-frame experimental liveness check; test it with the target webcam against live faces, phone photos, printed photos, and video replays before relying on it for security decisions.
 
 The monitor writes authentication events, suspicious activity, and rebuilt statistics to `logs/`. It is the only project script that listens on UDP port `5005`; the GUI only sends events.

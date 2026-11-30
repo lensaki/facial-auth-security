@@ -4,6 +4,7 @@ import socket
 import time
 from datetime import datetime
 from pathlib import Path
+from event_signing import sign_event
 
 model = Path(__file__).resolve().parent / "models" / "yunet.onnx"
 detector = cv2.FaceDetectorYN.create(
@@ -43,9 +44,7 @@ try:
                 }
 
                 message = json.dumps(event)
-                sender.sendto(
-                    message.encode("utf-8"), ("127.0.0.1", 5005)
-                )
+                sender.sendto(sign_event(event), ("127.0.0.1", 5005))
                 print(message)
 
             face_present = True

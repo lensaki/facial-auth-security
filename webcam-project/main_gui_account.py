@@ -457,7 +457,11 @@ class FaceGUI:
         remaining = self.deadline - now
         if remaining > 0:
             return f"Look at the camera    {math.ceil(remaining)}"
-        self.samples.append(self.auth.analyze_face(self.frame, self.faces[0], self.selected_user))
+        sample = self.auth.analyze_face(self.frame, self.faces[0], self.selected_user)
+        if sample["liveness"] == "undecided":
+            # Face too close to the frame edge: not a spoof verdict, skip this frame.
+            return "Move your face into the centre of the frame."
+        self.samples.append(sample)
         if len(self.samples) < SAMPLE_COUNT:
             return "Verifying…"
 
@@ -545,6 +549,7 @@ class FaceGUI:
             if diagnostic:
                 result = self.results[index]
                 lines = (f"{result['identity'] or 'Unknown'} | Similarity: {display_score(result['similarity'])}",
+                         "Move into the frame to check liveness" if result["liveness"] == "undecided" else
                          f"Liveness: {result['liveness'].upper()} | Score: {display_score(result['liveness_score'])}")
                 for row, line in enumerate(lines):
                     cv2.putText(preview, line, (max(0, x), max(22, y - 30) + 22 * row),

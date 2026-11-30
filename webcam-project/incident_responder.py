@@ -21,6 +21,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from threading import Thread
+from event_signing import sign_event
 
 BASE = Path(__file__).resolve().parent
 
@@ -29,6 +30,10 @@ BASE = Path(__file__).resolve().parent
 RULES = {
     "suspected_spoof": ("high", "suspected spoof"),
     "repeated_failed_authentication": ("medium", "repeated failed authentication"),
+    # Rejected UDP packets: alert only.  The claimed user is attacker-controlled,
+    # so these rules must never be added to LOCKING_RULES.
+    "forged_event": ("high", "forged security event"),
+    "replayed_event": ("high", "replayed security event"),
 }
 # Rules that lock a (non-admin) account.  Remove a rule here to make it alert-only.
 LOCKING_RULES = {"suspected_spoof", "repeated_failed_authentication"}
@@ -160,7 +165,7 @@ def popup(title, message):
 def send_udp(event):
     sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sender.sendto(json.dumps(event, separators=(",", ":")).encode("utf-8"), UDP_ADDRESS)
+        sender.sendto(sign_event(event), UDP_ADDRESS)
     except OSError:
         pass
     finally:

@@ -1,3 +1,6 @@
 .venv/
 webcam-project/logs/responder_state.json
 webcam-project/logs/alerts.jsonl
+
+# HMAC secret for signed UDP events - never commit
+webcam-project/event_key.bin

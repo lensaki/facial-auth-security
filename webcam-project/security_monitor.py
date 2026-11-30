@@ -5,6 +5,8 @@ from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 
+from event_signing import EventVerifier
+
 
 BASE = Path(__file__).resolve().parent
 LOGS = BASE / "logs"
@@ -161,14 +163,49 @@ def record_suspected_spoof(event, reported_attempts):
     print("Suspected spoof attempt detected")
 
 
-def process_packet(packet, statistics, failures, reported_spoof_attempts):
-    try:
-        event = json.loads(packet.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+REJECT_RULES = {"forged": "forged_event", "replayed": "replayed_event",
+                "malformed": "malformed_event"}
+REJECT_REASONS = {
+    "forged": "missing or invalid HMAC signature",
+    "replayed": "nonce already seen or timestamp outside the allowed window",
+    "malformed": "packet is not valid UTF-8 JSON object",
+}
+SIGNING_FIELDS = ("nonce", "sent_at", "hmac")
+
+
+def record_rejected_packet(status, claimed, address):
+    """Log a packet that failed verification. It is never treated as an auth event."""
+    source = f"{address[0]}:{address[1]}" if address else "unknown"
+    user = None
+    if isinstance(claimed, dict):
+        for field in ("username", "requested_user", "user"):
+            if isinstance(claimed.get(field), str) and claimed[field].strip():
+                user = claimed[field]   # untrusted: just what the sender claimed
+                break
+    alert = {
+        "timestamp": datetime.now().astimezone().isoformat(),
+        "event": "suspicious_authentication_activity",
+        "rule": REJECT_RULES[status],
+        "user": user,
+        "source": source,
+        "reason": REJECT_REASONS[status],
+    }
+    append_json_line(SUSPICIOUS_FILE, alert)
+    print(f"[REJECTED] {status} event from {source}", flush=True)
+
+
+def process_packet(packet, statistics, failures, reported_spoof_attempts,
+                   verifier=None, address=None):
+    # Verify first: only authentic, fresh, non-replayed packets get processed.
+    status, event = (verifier or default_verifier()).verify(packet)
+    if status != "ok":
+        record_rejected_packet(status, event, address)
         return
 
-    if not isinstance(event, dict) or event.get("event") != "recognition_attempt":
+    if event.get("event") != "recognition_attempt":
         return
+    for field in SIGNING_FIELDS:   # keep the logs identical to the pre-signing format
+        event.pop(field, None)
 
     append_json_line(EVENTS_FILE, event)
     if is_authentication(event):
@@ -188,6 +225,16 @@ def process_packet(packet, statistics, failures, reported_spoof_attempts):
     record_failed_attempt(event, failures)
 
 
+_verifier = None
+
+
+def default_verifier():
+    global _verifier
+    if _verifier is None:
+        _verifier = EventVerifier()
+    return _verifier
+
+
 def main():
     udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -199,12 +246,14 @@ def main():
         SUSPICIOUS_FILE.touch(exist_ok=True)
         statistics = load_statistics()
         write_statistics(statistics)
+        verifier = default_verifier()
         failures = defaultdict(deque)
         reported_spoof_attempts = set()
         print("Security monitor listening on UDP 127.0.0.1:5005", flush=True)
         while True:
-            packet, _address = udp_socket.recvfrom(65535)
-            process_packet(packet, statistics, failures, reported_spoof_attempts)
+            packet, address = udp_socket.recvfrom(65535)
+            process_packet(packet, statistics, failures, reported_spoof_attempts,
+                           verifier, address)
     except KeyboardInterrupt:
         pass
     finally:

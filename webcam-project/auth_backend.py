@@ -15,7 +15,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from liveness import LIVE, SPOOF, UNDECIDED, decide_liveness
 from security_monitor import UDP_ADDRESS
+from event_signing import sign_event
 
 BASE = Path(__file__).resolve().parent
 MODELS = BASE / "models"
@@ -48,7 +50,14 @@ def face_key(name):
 
 
 def evaluate_samples(samples):
-    """Choose one real sample that represents the majority decision."""
+    """Choose one real sample that represents the majority decision.
+
+    A single spoof frame is not enough: unless the mean P(spoof) over the last
+    SPOOF_FRAMES samples reaches SPOOF_THRESHOLD, spoof frames are re-judged on
+    recognition alone (see liveness.decide_liveness).
+    """
+    if decide_liveness([s.get("live_probability") for s in samples]) != SPOOF:
+        samples = [_without_spoof(s) for s in samples]
     passed = [sample for sample in samples if sample["result"] == "recognized"]
     if len(passed) > len(samples) // 2:
         candidates = passed
@@ -60,6 +69,14 @@ def evaluate_samples(samples):
         sample["similarity"] if sample["similarity"] is not None else -2
     ))
     return candidates[len(candidates) // 2]
+
+
+def _without_spoof(sample):
+    """Return a spoof-flagged frame re-judged on recognition alone (attempt looks live)."""
+    if sample["result"] != "spoof":
+        return sample
+    return {**sample, "result": sample["identity_result"], "liveness": LIVE,
+            "liveness_pass": True, "liveness_score": sample["live_probability"]}
 
 
 class AuthBackend:
@@ -323,12 +340,15 @@ class AuthBackend:
                 LOGGER.exception("Could not load MiniFASNetV2")
         if self.liveness_detector is not None:
             try:
-                live, confidence = self.liveness_detector.predict(frame, bbox)
-                if math.isfinite(confidence):
-                    return ("live" if live else "spoof"), round(confidence, 4)
+                state, live_probability = self.liveness_detector.assess(frame, bbox)
+                if state == UNDECIDED:
+                    return UNDECIDED, None, None
+                if math.isfinite(live_probability):
+                    confidence = live_probability if state == LIVE else 1.0 - live_probability
+                    return state, round(confidence, 4), round(live_probability, 4)
             except Exception:
                 LOGGER.exception("MiniFASNetV2 inference failed")
-        return "unavailable", None
+        return "unavailable", None, None
 
     def analyze_face(self, frame, face, requested_user=None):
         bbox = list(map(int, face[:4]))
@@ -343,29 +363,34 @@ class AuthBackend:
             key=lambda match: match[0], default=(None, None, None)
         )
         recognition_pass = score is not None and score >= THRESHOLD
-        liveness, confidence = self.predict_liveness(frame, bbox)
+        liveness, confidence, live_probability = self.predict_liveness(frame, bbox)
+        if not recognition_pass:
+            identity_result = "unknown"
+        elif requested_user is not None and owner != requested_user:
+            identity_result = "wrong_identity"
+        else:
+            identity_result = "recognized"
+        # "undecided" (face too close to the frame edge) is never a spoof verdict; the
+        # login flow skips such frames and the diagnostic view just shows the hint.
         if liveness == "unavailable":
             result = "liveness_unavailable"
-        elif liveness == "spoof":
+        elif liveness == SPOOF:
             result = "spoof"
-        elif not recognition_pass:
-            result = "unknown"
-        elif requested_user is not None and owner != requested_user:
-            result = "wrong_identity"
         else:
-            result = "recognized"
+            result = identity_result
         return {"identity": (owner or label) if recognition_pass else None,
                 "similarity": round(score, 4) if score is not None else None,
                 "recognition_pass": recognition_pass, "liveness": liveness,
                 "liveness_pass": liveness == "live", "liveness_score": confidence,
+                "live_probability": live_probability,
+                "identity_result": identity_result,
                 "result": result, "bbox": bbox}
 
     def send_security_event(self, event, **details):
         payload = {"event": event, "timestamp": datetime.now().astimezone().isoformat(),
                    "session_id": self.session_id, **details}
         try:
-            self.sender.sendto(json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-                               UDP_ADDRESS)
+            self.sender.sendto(sign_event(payload), UDP_ADDRESS)
         except OSError as exc:
             LOGGER.warning("UDP send failed: %s", exc)
             return False
